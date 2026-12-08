@@ -565,6 +565,8 @@ def compile_bounded_markdown_view(
     footer_reserve_tokens: int = 60,
     query: str = None,
     k_hops: int = 2,
+    dependencies=None,
+    required_edges=(),
 ) -> str:
     """
     Assembles a token-bounded GitHub-flavored Markdown view from SQLite.
@@ -628,13 +630,10 @@ def compile_bounded_markdown_view(
     if remaining_budget < 0:
         remaining_budget = 0
 
-    # --- Section 2: Knowledge graph, top-K by relevance until budget runs out ---
-    graph_lines = ["## 2. KNOWLEDGE GRAPH MEMORY (Verified Facts)"]
-    included = 0
-    if not graph_rows:
-        graph_lines.append("*(No active knowledge graph nodes established for this session)*")
-    else:
-        used = count_tokens(graph_lines[0])
+    if dependencies is not None:
+        from dependency_context import select_context
+
+        lines = {}
         for row in graph_rows:
             # Type tag shown when known — UNKNOWN means the row was
             # written before the type columns existed (pre-migration).
@@ -654,23 +653,67 @@ def compile_bounded_markdown_view(
                     f"`[{row['target_entity']}]{type_tag_tgt}`\n"
                     f"  └── Source Citation: \"{row['citation_quote']}\""
                 )
-            line_tokens = count_tokens(line)
-            if used + line_tokens > remaining_budget:
-                break
-            graph_lines.append(line)
-            used += line_tokens
-            included += 1
 
-    omitted = len(graph_rows) - included
-    if omitted > 0:
-        graph_lines.append(
-            f"\n*({omitted} lower-relevance fact(s) omitted to fit the {max_tokens}-token "
-            f"budget. Call drill-down on a COMPRESSED node, or raise max_tokens, to see more.)*"
+            lines[str(row["edge_id"])] = line
+
+        def render(ids, missing):
+            # Always disclose unresolved obligations; do not silently trim them.
+            status = ", ".join(missing) if missing else "none"
+            header = "## 2. KNOWLEDGE GRAPH MEMORY (Selected Facts)"
+            footer = f"Unresolved required edges: {status}; omitted edges: {len(lines) - len(ids)}"
+            return "\n\n".join([var_section, "\n".join([header] + [lines[k] for k in ids]), footer])
+
+        result = select_context(
+            lines,
+            {str(k): tuple(str(v) for v in vs) for k, vs in dependencies.items()},
+            tuple(str(k) for k in required_edges),
+            render, count_tokens, max_tokens,
         )
-    graph_section = "\n".join(graph_lines)
-    
-    final_markdown = f"{var_section}\n\n{graph_section}"
-    
+        final_markdown = result.text
+    else:
+        # --- Section 2: Knowledge graph, top-K by relevance until budget runs out ---
+        graph_lines = ["## 2. KNOWLEDGE GRAPH MEMORY (Verified Facts)"]
+        included = 0
+        if not graph_rows:
+            graph_lines.append("*(No active knowledge graph nodes established for this session)*")
+        else:
+            used = count_tokens(graph_lines[0])
+            for row in graph_rows:
+                # Type tag shown when known — UNKNOWN means the row was
+                # written before the type columns existed (pre-migration).
+                stype = (row["source_type"] or "UNKNOWN").lower()
+                ttype = (row["target_type"] or "UNKNOWN").lower()
+                type_tag_src = f" <{stype}>" if stype != "unknown" else ""
+                type_tag_tgt = f" <{ttype}>" if ttype != "unknown" else ""
+                if row["hierarchy_level"] == 2:
+                    line = (
+                        f"* `[{row['source_entity']}]{type_tag_src}` --({row['relationship']})--> "
+                        f"`[{row['target_entity']}]{type_tag_tgt}` "
+                        f"`[COMPRESSED | drill-down id: {row['edge_id']}]`"
+                    )
+                else:
+                    line = (
+                        f"* `[{row['source_entity']}]{type_tag_src}` --({row['relationship']})--> "
+                        f"`[{row['target_entity']}]{type_tag_tgt}`\n"
+                        f"  └── Source Citation: \"{row['citation_quote']}\""
+                    )
+                line_tokens = count_tokens(line)
+                if used + line_tokens > remaining_budget:
+                    break
+                graph_lines.append(line)
+                used += line_tokens
+                included += 1
+
+        omitted = len(graph_rows) - included
+        if omitted > 0:
+            graph_lines.append(
+                f"\n*({omitted} lower-relevance fact(s) omitted to fit the {max_tokens}-token "
+                f"budget. Call drill-down on a COMPRESSED node, or raise max_tokens, to see more.)*"
+            )
+        graph_section = "\n".join(graph_lines)
+        
+        final_markdown = f"{var_section}\n\n{graph_section}"
+        
     # Save the generated markdown file to a scratchpad folder based on its title
     safe_title = re.sub(r'[^a-zA-Z0-9_\-]', '_', title)
     safe_title = safe_title[:100].strip('_')
